@@ -91,6 +91,9 @@ column per source node, in SI units:
 | `cmb_topography` | m per kg/m² | dynamic topography of the CMB, outward positive |
 | `surface_velocity` | m/s per kg/m² | coefficient of the root mean square horizontal speed |
 
+With the keyword `velocity_nodes`, `Kernels` also holds the velocity at chosen nodes inside
+the mantle ([Velocity inside the mantle](#velocity-inside-the-mantle)).
+
 A kernel is the response to a sheet of 1 kg/m² in one spherical harmonic at the source
 node. `K.row(l)` gives the row of degree `l`. Where the frame rule refuses degree 1, the
 rows start at `l = 2`.
@@ -166,6 +169,26 @@ Z = sj.admittance(dg, F.surface_topography, "real_4pi")     # (21,), s^-2
 weights = np.where(np.arange(21) >= 2, 1.0, 0.0)
 misfit = sj.spectral_misfit(F.geoid, np.zeros((2, 21, 21)), weights, "real_4pi")
 assert np.all(np.isfinite(np.asarray(grid))) and np.isfinite(float(misfit))
+```
+
+## Velocity inside the mantle
+
+The keyword `velocity_nodes` of `stokes_kernels` selects static output nodes, given as
+node indices. For each output node, `Kernels.horizontal_velocity` holds
+$u_t(r_k)\sqrt{l(l+1)}$ and `Kernels.radial_velocity` holds $u_r(r_k)$. Both have the
+shape `(K, L, N)` and the unit m/s per kg/m². `apply` gives the matching fields of shape
+`(K, 2, L+1, L+1)`. A call without the keyword runs the same program as before, and its
+cost grows with the number of output nodes.
+
+```python
+nodes = tuple(range(55, 65))                                # the top ten nodes
+Kv = sj.stokes_kernels(profile, config, velocity_nodes=nodes)
+assert Kv.horizontal_velocity.shape == (10, 20, 65)         # (output node, degree, source)
+Fv = sj.apply(Kv, density, profile)
+assert Fv.horizontal_velocity.shape == (10, 2, 21, 21)      # m/s
+# At the surface node the horizontal velocity is the surface velocity.
+assert np.allclose(np.asarray(Fv.horizontal_velocity[-1]), np.asarray(F.surface_velocity),
+                   rtol=0.0, atol=1e-14 * float(np.max(np.abs(np.asarray(F.surface_velocity)))))
 ```
 
 ## File formats

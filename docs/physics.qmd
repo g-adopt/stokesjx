@@ -284,6 +284,15 @@ u_t(R)\,\sqrt{L} \quad \text{(m/s per kg/m²)}
 \tag{9.4}
 $$
 
+$$
+u_t(r_k)\,\sqrt{L}, \qquad u_r(r_k) \quad \text{(m/s per kg/m²)}
+\tag{9.5}
+$$
+
+(9.5) is the velocity at an output node $k$ inside the mantle (`velocity_nodes`). The
+velocity does not jump at a sheet, so the value at the source node is that of both sides.
+At the surface node, $u_t(R)\sqrt{L}$ is (9.4), and $u_r$ is zero at both boundaries.
+
 Under a no-slip surface the surface velocity is zero by construction. The dimensionless
 geoid kernel of Hager and Clayton (1989), per unit $\delta\rho\, dr$, is
 $G_l = (2l+1)\, g N / (4\pi G R)$ with $N$ of (9.1).
@@ -448,7 +457,11 @@ working precision (Giraud et al. 2005, Theorem 2).
 **Row carry.** The outputs are linear functionals of the state at the surface and at the
 CMB. Each output row is carried through the triangular factors of the Gram-Schmidt steps,
 so the rows shrink where the basis grows. A kernel underflows only where it is below
-1e-308 of its scale ($l$ above about 1100).
+1e-308 of its scale ($l$ above about 1100). The velocity (9.5) at an output node $k$ is a
+row of the state at $r_k$. Each sweep sets this row when it reaches node $k$ and then
+carries it away from $k$ in the same way. The upward sweep serves the sources above $k$,
+whose state at $r_k$ satisfies the CMB conditions. The downward sweep serves the sources
+at or below $k$.
 
 **Node system.** At node $j$ the state below the sheet satisfies the CMB conditions, and
 the state above it satisfies the surface conditions. Their difference is the jump of

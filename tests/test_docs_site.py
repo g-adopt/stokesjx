@@ -74,7 +74,7 @@ FORBIDDEN = ("NOTES/", "CODE-A", "PLAN.md", "CONVENTIONS.md", "HANDOVER", "TOLER
 #: The author's ORCID, which the citation page and CITATION.cff state.
 ORCID = "0000-0002-1316-3170"
 #: The number of Python blocks of each page that ``test_page_code_runs`` runs.
-CODE_BLOCKS = {"index.qmd": 5, "gradients.qmd": 2}
+CODE_BLOCKS = {"index.qmd": 6, "gradients.qmd": 2}
 
 
 def _load_check_site():
