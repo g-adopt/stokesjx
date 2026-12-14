@@ -19,6 +19,9 @@ sweeps through the triangular factors as the surface and CMB rows
   exponentials.
 - I4: ``fields.apply`` and ``Layers.fields``; I5: ``jit``, ``vmap`` and ``jax.grad`` with
   respect to ``log eta`` and the cut radii; I6: the refusals of the static output nodes.
+- I7: the configuration of reckless (cuts with overlapping ranges, one of them in an interval of
+  uniform viscosity, and the table of interval exponentials) against the cut oracle; I8: the mass
+  balance between ``u_r`` and ``u_t`` on a 290-node table of that configuration.
 """
 
 from __future__ import annotations
@@ -67,6 +70,12 @@ DOT_RTOL = 1e-12
 # truncation error is about 1e-8 relative.
 FD_RTOL = 1e-6
 FD_STEP = 1e-4
+# The mass balance d(rho0 r^2 u_r)/dr = sqrt(L) rho0 r (u_t sqrt(L)) integrated from the CMB by the
+# trapezoid rule on a 10 km table: the trapezoid error at the kinks of u_t (viscosity jumps up to
+# 3.5 decades), measured 5.4e-4 (TALA) and 6.1e-4 (incompressible) of the largest value. The
+# velocity of the neighbouring node in place of the right one misses by 4.6e-2 (negative control).
+MASS_TOL = 2e-3
+MASS_NEG_MIN = 1e-2
 # A vmap over the viscosity against single solves: other batch shapes in every stage
 # (the VMAP_TOL of test_interval_exponentials).
 VMAP_TOL = 1e-13
@@ -402,3 +411,90 @@ def test_i6_refusals():
         warnings.simplefilter("error")
         K = sj.stokes_kernels(p, cfg, velocity_nodes=[-1])
     assert K.velocity_nodes == (11,)
+
+
+# ---------------------------------------------------------------------------
+# I7, I8: the reckless configuration.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("form_name", ["tala", "default"])
+def test_i7_oracle_overlapping_cuts_table(form_name):
+    """I7: the profile of ``overlapping_fj3`` (three cuts whose ranges are the whole table, one in
+    an interval of uniform viscosity) with the table of interval exponentials, every node an
+    output node, against the cut oracle of ``reference_cut`` with the same three cuts (built from
+    the input table and the layer viscosities, not from the profile)."""
+    import reference_mpmath as ro
+    _, B, eta = tcc.layers("FJ3")
+    p = overlapping_fj3()
+    r = np.asarray(p.radius)
+    n = r.size
+    cfg = sj.StokesConfig(lmax=max(ORACLE_DEGREES), formulation=tcc.FORMS[form_name])
+    K = sj.stokes_kernels(p, cfg, exponentials=sj.interval_exponentials(p, cfg), velocity_nodes=tuple(range(n)))
+    T0, cuts = rc.cut_table(tcc.ref_input("FJ3"), B, eta, tcc.cut_index("FJ3"))
+    spare = float(np.asarray(p.cut_radius)[-1])
+    a = int(np.searchsorted(r, spare, side="right") - 1)
+    assert T0.eta[a] == T0.eta[a + 1]                      # the third cut changes no viscosity
+    cuts = tuple((int(i), repr(float(c))) for i, c in list(cuts) + [(a + 1, spare)])
+    table, physics = rc.as_node_table(T0), tcc.physics(form_name)
+    CutModel = rc._cut_model_class()
+    ref = _oracle_velocity(lambda l: CutModel(table, physics, ro.Discretisation(), l, cuts), table, physics,
+                           ORACLE_DEGREES, n)
+    worst = 0.0
+    for l in ORACLE_DEGREES:
+        row = K.row(l)
+        e = max(_el(np.asarray(K.horizontal_velocity)[:, row], ref[l][0]),
+                _el(np.asarray(K.radial_velocity)[:, row], ref[l][1]))
+        print(f"{form_name} l = {l}: {e:.2e}")
+        worst = max(worst, e)
+    assert worst <= ORACLE_TOL
+
+
+def _cumulative_trapezoid(f, x):
+    """Cumulative trapezoid integral of ``f`` (first axis) over ``x``, zero at ``x[0]``."""
+    dx = np.diff(x).reshape((-1,) + (1,) * (f.ndim - 1))
+    return np.concatenate([np.zeros((1,) + f.shape[1:]), np.cumsum(0.5 * (f[1:] + f[:-1]) * dx, axis=0)])
+
+
+@pytest.mark.parametrize("compressible", [True, False])
+def test_i8_mass_balance(compressible):
+    """I8: on a 290-node table (10 km) with five cuts with overlapping ranges (four layer
+    boundaries between nodes, viscosities 1e23 / 10^19.5 / 1e21 / 10^22.5 / 1e22 Pa s, and one cut
+    in an interval of uniform viscosity) and the table of interval exponentials, at lmax 7, every
+    node an output node: the fields of a smooth density satisfy the continuity equation,
+    ``rho0 r^2 u_r(r) = integral from r_c to r of sqrt(L) rho0 r' (u_t sqrt(L)) dr'`` under TALA
+    (``rho0 = 1`` incompressible), by the trapezoid rule. This ties the horizontal velocity of
+    every node to the radial velocity of the same solution; the velocity of the neighbouring node
+    must miss (negative control)."""
+    r = np.linspace(3480e3, 6371e3, 290)
+    rho0 = 5560.0 - 2200.0 * (r - r[0]) / (r[-1] - r[0])
+    tops = np.array([6371e3 - 100e3, 6371e3 - 402e3, 6371e3 - 657e3, 6371e3 - 1496e3])
+    eta = 10.0 ** np.select([r >= tops[0], r >= tops[1], r >= tops[2], r >= tops[3]], [23.0, 19.5, 21.0, 22.5], 22.0)
+    cut = np.concatenate([tops, [0.5 * (r[10] + r[11])]])
+    st = sj.NodeStructure.from_radius(r, consistent_core=False, cuts=[(0, r.size - 1)] * cut.size,
+                                      overlapping_cuts=True)
+    p = sj.RadialProfile(r, rho0, eta, core_density=9900.0, core_mass=1.9355e24, cut_radius=cut, structure=st)
+    cfg = sj.StokesConfig(lmax=7, formulation=sj.Formulation(compressible=compressible))
+    K = sj.stokes_kernels(p, cfg, exponentials=sj.interval_exponentials(p, cfg), velocity_nodes=tuple(range(r.size)))
+    x = (r - r[0]) / (r[-1] - r[0])
+    rng = np.random.default_rng(1)
+    density = np.zeros((r.size, 2, 8, 8))
+    for l in range(1, 8):
+        for m in range(l + 1):
+            for cs in range(2 if m else 1):
+                a = rng.normal(size=3)
+                density[:, cs, l, m] = a[0] + a[1] * np.cos(np.pi * x) + a[2] * np.sin(2 * np.pi * x)
+    F = sj.apply(K, density, p)
+    h, ur = np.asarray(F.horizontal_velocity), np.asarray(F.radial_velocity)        # (N, 2, 8, 8)
+    l = np.arange(8.0)
+    sqrt_L = np.sqrt(l * (l + 1))[None, None, :, None]
+    rr = r[:, None, None, None]
+    rho = rho0[:, None, None, None] if compressible else 1.0
+    lhs = rho * rr ** 2 * ur
+    scale = np.max(np.abs(lhs))
+    f = rho * rr * sqrt_L * h
+    e = np.max(np.abs(lhs - _cumulative_trapezoid(f, r))) / scale
+    shifted = np.concatenate([f[1:], f[-1:]])
+    e_neg = np.max(np.abs(lhs - _cumulative_trapezoid(shifted, r))) / scale
+    print(f"compressible={compressible}: {e:.2e}, neighbouring node {e_neg:.2e}")
+    assert e <= MASS_TOL and e_neg >= MASS_NEG_MIN
