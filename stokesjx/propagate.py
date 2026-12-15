@@ -53,7 +53,7 @@ from jax import lax
 
 from . import boundary, linalg, system
 from .formulation import DegreeOneFrame, Formulation, Hydrostatic, Terms, Uniform, resolve_degree_one, terms
-from .kernels import Kernels, StokesConfig
+from .kernels import IntervalExponentials, Kernels, StokesConfig
 from .profile import NodeStructure, RadialProfile, check_cut_leaf, mantle_mass
 from .units import Units
 
@@ -316,8 +316,8 @@ def background_gravity(profile: RadialProfile, formulation: Formulation, units: 
     raise TypeError(formulation.background)
 
 
-def interval_steps(profile: RadialProfile, eta_ref, plan: StaticPlan,
-                   config: StokesConfig) -> tuple[jax.Array, jax.Array]:
+def interval_steps(profile: RadialProfile, eta_ref, plan: StaticPlan, config: StokesConfig,
+                   exponentials: IntervalExponentials | None = None) -> tuple[jax.Array, jax.Array]:
     """The interval steps of both sweeps in ``z`` coordinates, ``(N - 1, L, 6, 6)`` each.
 
     ``Z_up[i - 1] = D_i E_i D_i^-1`` carries ``z(r_(i-1))`` to ``z(r_i)``, and
@@ -351,6 +351,11 @@ def interval_steps(profile: RadialProfile, eta_ref, plan: StaticPlan,
     The fractions are at most ``1 + 2 eps``, so the sub-exponents stay inside the static
     Pade bound of their interval, and ``f_lo + f_hi = 1`` up to rounding.
 
+    With ``exponentials`` (a static branch), ``E_i`` and ``E_i^-1`` come from the table and
+    the Pade call holds the ``2 C`` sub-exponents only. Under
+    ``structure.overlapping_cuts`` (a static branch), the steps of an interval that holds
+    two cuts are NaN, because the interval would need three viscosities.
+
     Parameters
     ----------
     profile
@@ -361,35 +366,17 @@ def interval_steps(profile: RadialProfile, eta_ref, plan: StaticPlan,
         The ``StaticPlan`` (degrees, Pade plan, material and TALA rules).
     config
         ``StokesConfig``: the density scale ``rho_s`` of ``config.units``.
+    exponentials
+        ``IntervalExponentials`` of the radius and ``rho0`` of ``profile``, or ``None``
+        (default).
     """
-    rho_s = config.units.density_scale
     structure = profile.structure
-    h = system.interval_widths(profile.radius, structure)
-    eta_bar, rho_bar = system.interval_material(profile.eta, profile.rho0, plan.material)
-    kappa_h = None
-    if plan.terms.anelastic:
-        kappa_h = system.kappa_widths(profile.radius, profile.rho0, structure, plan.kappa_rule)
-    B = system.balanced_exponent(plan.degrees, rho_bar / rho_s, h, kappa_h, self_gravity=plan.terms.self_gravity)
-    if structure.cuts:
-        n, C = B.shape[2], len(structure.cuts)
-        a, h_lo, h_hi = system.cut_intervals(profile.radius, profile.cut_radius, structure)   # (C,) each
-        Ba = B[:, :, a]                                                                         # (6, 6, C, L)
-        # The two sub-exponents of every cut interval, appended to the batch of the
-        # interval exponents: one Pade call for n + 2 C exponents.
-        B = jnp.concatenate([B, (h_lo / h[a])[None, None, :, None] * Ba,
-                             (h_hi / h[a])[None, None, :, None] * Ba], axis=2)
-    E, E_inv = linalg.expm_pade_pair(B, plan.pade.order, plan.pade.squarings)
-    if structure.cuts:
-        E_lo, E_lo_inv = E[:, :, n:n + C], E_inv[:, :, n:n + C]
-        E_hi, E_hi_inv = E[:, :, n + C:], E_inv[:, :, n + C:]
-        E, E_inv = E[:, :, :n], E_inv[:, :, :n]
-    if plan.terms.anelastic and structure.pairs:
-        dE, dE_inv = system.anelastic_pair_terms(plan.degrees, profile.rho0, structure)
-        E, E_inv = E + dE, E_inv + dE_inv
+    eta_bar, E, E_inv, cut = _pade_pairs(profile, plan, config, exponentials)
     e_rel = eta_bar / eta_ref
     if not structure.cuts:
         to_scan = lambda Z: jnp.moveaxis(system.viscosity_similarity(Z, e_rel), (0, 1), (2, 3))
         return to_scan(E), to_scan(E_inv)
+    a, E_lo, E_lo_inv, E_hi, E_hi_inv = cut
     vs = system.viscosity_similarity
     Z, Z_inv = vs(E, e_rel), vs(E_inv, e_rel)
     # The node viscosities on both sides of each cut: node a lies at or below the cut
@@ -398,9 +385,96 @@ def interval_steps(profile: RadialProfile, eta_ref, plan: StaticPlan,
     product = lambda X, Y: jnp.einsum("ijcl,jkcl->ikcl", X, Y)
     Z_cut = product(vs(E_hi, e_hi), vs(E_lo, e_lo))                 # upward: lower part first
     Z_cut_inv = product(vs(E_lo_inv, e_lo), vs(E_hi_inv, e_hi))     # downward: upper part first
+    if structure.overlapping_cuts:
+        shared = (jnp.sum(a[:, None] == a[None, :], axis=1) > 1)[None, None, :, None]
+        Z_cut, Z_cut_inv = jnp.where(shared, jnp.nan, Z_cut), jnp.where(shared, jnp.nan, Z_cut_inv)
     Z, Z_inv = Z.at[:, :, a].set(Z_cut), Z_inv.at[:, :, a].set(Z_cut_inv)
     to_scan = lambda Z: jnp.moveaxis(Z, (0, 1), (2, 3))
     return to_scan(Z), to_scan(Z_inv)
+
+
+def _pade_pairs(profile: RadialProfile, plan: StaticPlan, config: StokesConfig, exponentials=None):
+    """The Pade pairs of ``interval_steps``: ``(eta_bar, E, E_inv, cut)`` with the
+    interval-mean viscosity, the pairs of the whole intervals with the TALA pair terms,
+    ``(6, 6, N - 1, L)`` each, and ``(a, E_lo, E_lo_inv, E_hi, E_hi_inv)`` of the cuts
+    (``None`` without cuts)."""
+    rho_s = config.units.density_scale
+    structure = profile.structure
+    h = system.interval_widths(profile.radius, structure)
+    eta_bar, rho_bar = system.interval_material(profile.eta, profile.rho0, plan.material)
+    kappa_h = None
+    if plan.terms.anelastic:
+        kappa_h = system.kappa_widths(profile.radius, profile.rho0, structure, plan.kappa_rule)
+    B = system.balanced_exponent(plan.degrees, rho_bar / rho_s, h, kappa_h, self_gravity=plan.terms.self_gravity)
+    n = B.shape[2] if exponentials is None else 0       # whole-interval exponents in the Pade batch
+    if structure.cuts:
+        C = len(structure.cuts)
+        a, h_lo, h_hi = system.cut_intervals(profile.radius, profile.cut_radius, structure)   # (C,) each
+        Ba = B[:, :, a]                                                                         # (6, 6, C, L)
+        # The two sub-exponents of every cut interval, appended to the batch of the
+        # interval exponents: one Pade call for n + 2 C exponents.
+        B = jnp.concatenate([B[:, :, :n], (h_lo / h[a])[None, None, :, None] * Ba,
+                             (h_hi / h[a])[None, None, :, None] * Ba], axis=2)
+    if exponentials is None or structure.cuts:
+        E, E_inv = linalg.expm_pade_pair(B, plan.pade.order, plan.pade.squarings)
+    cut = None
+    if structure.cuts:
+        E_lo, E_lo_inv = E[:, :, n:n + C], E_inv[:, :, n:n + C]
+        E_hi, E_hi_inv = E[:, :, n + C:], E_inv[:, :, n + C:]
+        E, E_inv = E[:, :, :n], E_inv[:, :, :n]
+        cut = (a, E_lo, E_lo_inv, E_hi, E_hi_inv)
+    if exponentials is not None:
+        E, E_inv = exponentials.steps, exponentials.inverse_steps
+    elif plan.terms.anelastic and structure.pairs:
+        dE, dE_inv = system.anelastic_pair_terms(plan.degrees, profile.rho0, structure)
+        E, E_inv = E + dE, E_inv + dE_inv
+    return eta_bar, E, E_inv, cut
+
+
+_pade_pairs_jit = jax.jit(_pade_pairs, static_argnames=("plan", "config"))
+
+
+def interval_exponentials(profile: RadialProfile, config: StokesConfig,
+                          discretisation: Discretisation = Discretisation()) -> IntervalExponentials:
+    """The interval exponentials of the radius and ``rho0`` of ``profile`` (low-layer entry;
+    ``kernels.interval_exponentials`` calls it with the default discretisation).
+
+    Parameters
+    ----------
+    profile
+        ``RadialProfile`` with concrete or traced leaves, checked as for ``solve``.
+    config
+        ``StokesConfig`` of the later solves.
+    discretisation
+        Test-only legacy switches (``Discretisation``), as for ``solve``.
+
+    Returns
+    -------
+    ``IntervalExponentials``.
+    """
+    if not isinstance(profile, RadialProfile):
+        raise TypeError(f"profile must be a RadialProfile, got {type(profile).__name__}")
+    plan = static_plan(profile.structure, config, discretisation)
+    check_profile(profile, plan, config)
+    _, E, E_inv, _ = _pade_pairs_jit(profile, plan, config)
+    return IntervalExponentials(E, E_inv, profile.radius, profile.rho0, (profile.structure, config, discretisation))
+
+
+def _check_exponentials(table, profile: RadialProfile, config: StokesConfig, discretisation: Discretisation) -> None:
+    """Refuse a table of another structure, configuration or discretisation (static), or of
+    another radius or ``rho0`` (where both are concrete)."""
+    if not isinstance(table, IntervalExponentials):
+        raise TypeError(f"exponentials must be IntervalExponentials, got {type(table).__name__}")
+    if table.key != (profile.structure, config, discretisation):
+        raise ValueError("the interval exponentials were built for another node structure, StokesConfig or "
+                         "discretisation; build them with interval_exponentials(profile, config)")
+    for name in ("radius", "rho0"):
+        mine, theirs = getattr(table, name), getattr(profile, name)
+        if isinstance(mine, jax.core.Tracer) or isinstance(theirs, jax.core.Tracer):
+            continue
+        if not np.array_equal(np.asarray(mine), np.asarray(theirs)):
+            raise ValueError(f"the interval exponentials were built for another {name} than the profile has; "
+                             "build them again with interval_exponentials(profile, config)")
 
 
 class SweepResult(NamedTuple):
@@ -499,7 +573,7 @@ def trace_count() -> int:
     return _TRACE_COUNT
 
 
-def _core(profile: RadialProfile, plan: StaticPlan, config: StokesConfig, ref_rule) -> dict:
+def _core(profile: RadialProfile, plan: StaticPlan, config: StokesConfig, ref_rule, exponentials=None) -> dict:
     """The forward map from the profile leaves to the kernel arrays (jitted below)."""
     global _TRACE_COUNT
     _TRACE_COUNT += 1
@@ -519,7 +593,7 @@ def _core(profile: RadialProfile, plan: StaticPlan, config: StokesConfig, ref_ru
     c_c = 4.0 * pi * G * rc * rho_s / g_c
 
     # Interval steps of all degrees.
-    Z_up, Z_down = interval_steps(profile, eta_ref, plan, config)
+    Z_up, Z_down = interval_steps(profile, eta_ref, plan, config, exponentials)
 
     # Boundary bases and output rows, converted to z = S y: a basis vector
     # maps by S, a row by S^-1. The boundary classes enter through
@@ -639,6 +713,18 @@ def check_profile(profile: RadialProfile, plan: StaticPlan, config: StokesConfig
             if not r_ref[lo] <= c < r_ref[hi]:
                 raise ValueError(f"the viscosity cut {q} at {c} m lies outside its range [{r_ref[lo]}, {r_ref[hi]}) m "
                                  f"(the nodes {lo} and {hi})")
+        if profile.structure.overlapping_cuts:
+            # The bracket rule of system.cut_intervals, on the host.
+            st = profile.structure
+            c = leaves["cut_radius"]
+            count = np.clip(np.sum(st.cut_mask & (r_ref[None, :] <= c[:, None]), axis=1), 1, st.cut_hi - st.cut_lo)
+            a = st.cut_lo + count - 1
+            values, counts = np.unique(a, return_counts=True)
+            if np.any(counts > 1):
+                i = int(values[counts > 1][0])
+                q = np.flatnonzero(a == i)
+                raise ValueError(f"the viscosity cuts {q.tolist()} at {c[q].tolist()} m lie in one interval (nodes "
+                                 f"{i} and {i + 1}); an interval can hold one cut")
     if "uniform_gravity" in leaves and not leaves["uniform_gravity"] > 0:
         raise ValueError(f"a uniform background gravity must be positive, got {leaves['uniform_gravity']}")
     if "eta" in leaves and np.any(leaves["eta"] <= 0):
@@ -694,7 +780,8 @@ def check_profile(profile: RadialProfile, plan: StaticPlan, config: StokesConfig
 
 
 def solve(profile: RadialProfile, config: StokesConfig, discretisation: Discretisation = Discretisation(),
-          *, _reference_viscosity: float | str = "largest", _warn_stacklevel: int = 2) -> Kernels:
+          *, exponentials: IntervalExponentials | None = None, _reference_viscosity: float | str = "largest",
+          _warn_stacklevel: int = 2) -> Kernels:
     """The kernels of a profile (low-layer entry; ``kernels.stokes_kernels`` calls it with
     the default discretisation).
 
@@ -706,6 +793,9 @@ def solve(profile: RadialProfile, config: StokesConfig, discretisation: Discreti
         ``StokesConfig``.
     discretisation
         Test-only legacy switches (``Discretisation``).
+    exponentials
+        ``IntervalExponentials`` of this radius and ``rho0`` (``interval_exponentials``),
+        or ``None`` (default).
     _reference_viscosity
         Private hook of the tests: the viscosity scale rule of ``reference_viscosity``.
         It selects a static branch of the jitted core.
@@ -735,5 +825,7 @@ def solve(profile: RadialProfile, config: StokesConfig, discretisation: Discreti
     if plan.tala_cut_across_pair:
         warnings.warn(TALA_CUT_WARNING, RuntimeWarning, stacklevel=_warn_stacklevel)
     check_profile(profile, plan, config)
-    out = _core_jit(profile, plan, config, _reference_viscosity)
+    if exponentials is not None:
+        _check_exponentials(exponentials, profile, config, discretisation)
+    out = _core_jit(profile, plan, config, _reference_viscosity, exponentials)
     return Kernels(degrees=plan.degrees, degree_one_frame=plan.frame, radius=profile.radius, **out)

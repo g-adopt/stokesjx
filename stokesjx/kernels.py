@@ -235,7 +235,7 @@ def _kernels_unflatten(aux, children) -> Kernels:
 jax.tree_util.register_pytree_node(Kernels, _kernels_flatten, _kernels_unflatten)
 
 
-def stokes_kernels(profile: RadialProfile, config: StokesConfig) -> Kernels:
+def stokes_kernels(profile: RadialProfile, config: StokesConfig, *, exponentials=None) -> Kernels:
     """The geoid, surface topography, CMB topography and surface velocity kernels of a
     radial profile, for the degrees ``1 .. config.lmax`` (``2 .. lmax`` where the frame
     rule refuses degree 1) and every node as a source.
@@ -248,6 +248,11 @@ def stokes_kernels(profile: RadialProfile, config: StokesConfig) -> Kernels:
         ``StokesConfig`` (static): ``lmax``, the flags of ``Formulation`` (gravity level,
         background, TALA, the boundary classes), the degree-1 frame, the units and the
         numerical options.
+    exponentials
+        ``IntervalExponentials`` from ``interval_exponentials(profile, config)`` (see there
+        for the derivatives), or ``None`` (default). A table of another structure or configuration raises
+        ``ValueError``, also under a trace; a table of another radius or ``rho0`` raises
+        where both are concrete.
 
     Returns
     -------
@@ -352,4 +357,70 @@ def stokes_kernels(profile: RadialProfile, config: StokesConfig) -> Kernels:
     from . import propagate
     # stacklevel 3: the TALA warning of solve names the line of the caller of this
     # function (solve -> stokes_kernels -> caller).
-    return propagate.solve(profile, config, _warn_stacklevel=3)
+    return propagate.solve(profile, config, exponentials=exponentials, _warn_stacklevel=3)
+
+
+class IntervalExponentials:
+    """The Pade pairs of the whole intervals of a fixed radius and ``rho0``, for
+    ``stokes_kernels(..., exponentials=...)``. Build it with ``interval_exponentials``.
+
+    Parameters
+    ----------
+    steps, inverse_steps
+        ``(6, 6, N - 1, L)`` float64: ``E_i`` and ``E_i^-1`` of every interval and degree,
+        in the balanced ``z`` coordinates, with the TALA pair terms of eq. 12.3 added.
+    radius, rho0
+        ``(N,)``: the leaves that the exponentials were computed from. ``solve`` compares
+        them with the profile where both are concrete.
+    key
+        Static: ``(structure, config, discretisation)`` of the build. ``solve`` refuses a
+        table whose key differs from that of the solve, also under a trace.
+    """
+
+    def __init__(self, steps, inverse_steps, radius, rho0, key):
+        self.steps, self.inverse_steps = steps, inverse_steps
+        self.radius, self.rho0 = radius, rho0
+        self.key = key
+
+
+def _exponentials_flatten(t: IntervalExponentials):
+    return (t.steps, t.inverse_steps, t.radius, t.rho0), t.key
+
+
+def _exponentials_unflatten(key, children) -> IntervalExponentials:
+    return IntervalExponentials(*children, key)
+
+
+jax.tree_util.register_pytree_node(IntervalExponentials, _exponentials_flatten, _exponentials_unflatten)
+
+
+def interval_exponentials(profile: RadialProfile, config: StokesConfig) -> IntervalExponentials:
+    """The interval exponentials of a fixed radius and ``rho0``, for repeated calls of
+    ``stokes_kernels`` in which only ``eta`` and ``cut_radius`` change.
+
+    Parameters
+    ----------
+    profile
+        ``RadialProfile``; the exponentials depend on its radius and ``rho0`` only.
+    config
+        ``StokesConfig`` of the later calls.
+
+    Returns
+    -------
+    IntervalExponentials
+        Pass it as ``stokes_kernels(profile, config, exponentials=...)``.
+
+    Notes
+    -----
+    The step across an interval is ``D expm(B) D^-1`` with a diagonal ``D`` of the
+    viscosity and an exponent ``B`` that does not depend on the viscosity
+    (NOTES/docs/equations.md section 4). The exponentials take most of the run time of a
+    call (about 70 % on a 290-node table with a cut in every interval); with the table a
+    call computes only the two sub-step exponentials of each viscosity cut, and the
+    kernels agree with a call without the table to rounding. The derivative of a later
+    call with respect to the radius or ``rho0`` does not pass through the table, so use
+    it only where these leaves are fixed; the derivatives with respect to ``eta`` and
+    ``cut_radius`` are complete.
+    """
+    from . import propagate
+    return propagate.interval_exponentials(profile, config)

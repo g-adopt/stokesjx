@@ -106,12 +106,16 @@ quartodoc:
         stokes_kernels is a pure function of a RadialProfile and a
         StokesConfig. It returns the four kernels per degree and node in SI
         units. The function is valid under jax.jit, jax.grad, jax.jvp and
-        jax.vmap.
+        jax.vmap. interval_exponentials computes the interval exponentials of a
+        fixed radius and reference density once, for repeated calls in which
+        only the viscosity and the viscosity cuts change.
       contents:
         - kernels.StokesConfig
         - kernels.Numerics
         - kernels.stokes_kernels
         - kernels.Kernels
+        - kernels.interval_exponentials
+        - kernels.IntervalExponentials
     - title: "Physics flags"
       desc: >
         The static flags of the problem: the gravity level, the background

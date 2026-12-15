@@ -53,7 +53,10 @@ Public names (``__all__``):
 
 - configuration and kernels: ``StokesConfig`` (static: ``lmax``, flags, units,
   ``Numerics``), ``Numerics`` (the static numerical options), ``stokes_kernels`` (the
-  pure function), ``Kernels`` (the four kernels per degree and node);
+  pure function), ``Kernels`` (the four kernels per degree and node),
+  ``interval_exponentials`` and ``IntervalExponentials`` (the interval exponentials of a
+  fixed radius and ``rho0``, which do not depend on the viscosity, computed once for
+  repeated solves);
 - flags: ``Formulation``, ``GravityModel``, ``Hydrostatic``, ``Uniform``,
   ``BoundaryCondition`` (the base class of ``FreeSlip`` and ``NoSlip``),
   ``DegreeOneFrame`` (the frame request of degree 1);
@@ -90,7 +93,7 @@ from .formulation import (  # noqa: E402
     NoSlip,
     Uniform,
 )
-from .kernels import Kernels, Numerics, StokesConfig, stokes_kernels  # noqa: E402
+from .kernels import IntervalExponentials, Kernels, Numerics, StokesConfig, interval_exponentials, stokes_kernels  # noqa: E402
 from . import fields, sh  # noqa: E402
 from .fields import Fields, admittance, apply, gravity_anomaly, quadrature_weights, surface_gravity  # noqa: E402
 from .profile import NodeLimits, NodeStructure, RadialProfile, integrate_gravity  # noqa: E402
@@ -104,7 +107,7 @@ __version__ = "0.1.0"
 __all__ = [
     "BoundaryCondition", "DegreeOneFrame", "Formulation", "FreeSlip", "GravityModel", "Hydrostatic",
     "NoSlip", "Uniform",
-    "Kernels", "Numerics", "StokesConfig", "stokes_kernels",
+    "Kernels", "Numerics", "StokesConfig", "stokes_kernels", "IntervalExponentials", "interval_exponentials",
     "Fields", "admittance", "apply", "gravity_anomaly", "quadrature_weights", "surface_gravity", "fields", "sh",
     "NodeLimits", "NodeStructure", "RadialProfile", "integrate_gravity", "Units",
     "spectral_misfit", "controls", "ControlVector", "Layers", "MovableRange", "NodeViscosity",

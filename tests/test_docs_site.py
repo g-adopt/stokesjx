@@ -209,7 +209,7 @@ def test_reference_lists_every_public_name():
     entries = _entries()
     assert len(entries) == len(set(entries)), "an entry is listed twice"
     assert set(entries) == _public_names(), (set(entries) ^ _public_names())
-    assert len(entries) == 44
+    assert len(entries) == 46
     for e in entries:
         _resolve(e)
     assert _public_constants() == PUBLIC_CONSTANTS

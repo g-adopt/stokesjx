@@ -130,6 +130,15 @@ class NodeStructure:
         an end node), and the first and the last interval of a range are not jump pairs
         (the bracket of a cut outside its range is clipped to these two intervals, so
         they must have a nonzero width).
+    overlapping_cuts
+        ``False`` (default): the check above. ``True``: the ranges of the cuts can
+        overlap and need not ascend, so every cut can have the range of the whole table
+        and lie in any interval (a layered viscosity with a varying number of boundaries
+        at free positions, as in a trans-dimensional sampler). Two cuts must not lie in
+        one interval: ``propagate.check_profile`` refuses this for a concrete
+        ``cut_radius``, and for a traced one every output is NaN. The node viscosities
+        must follow the cuts: the viscosity of the layer below a cut at the nodes at or
+        below it and of the layer above at the nodes above it.
 
     Attributes
     ----------
@@ -156,6 +165,7 @@ class NodeStructure:
     consistent_core: bool
     limits: NodeLimits | None = None
     cuts: tuple[tuple[int, int], ...] = ()
+    overlapping_cuts: bool = False
 
     def __post_init__(self):
         """Check the static description of the viscosity cuts (``cuts``)."""
@@ -168,7 +178,7 @@ class NodeStructure:
             if not 0 <= lo < hi <= n - 1:
                 raise ValueError(f"cut {q} has the range nodes ({lo}, {hi}); they must satisfy "
                                  f"0 <= lo < hi <= {n - 1} (the last node index)")
-            if lo < previous_hi:
+            if lo < previous_hi and not self.overlapping_cuts:
                 raise ValueError(f"cut {q} with the range nodes ({lo}, {hi}) starts below the end node {previous_hi} "
                                  "of the cut before it: the cuts must ascend and must not overlap (a shared end "
                                  "node is allowed)")
@@ -242,7 +252,7 @@ class NodeStructure:
         return m
 
     @classmethod
-    def from_radius(cls, radius, *, consistent_core: bool, cuts=()) -> "NodeStructure":
+    def from_radius(cls, radius, *, consistent_core: bool, cuts=(), overlapping_cuts: bool = False) -> "NodeStructure":
         """Structure of a concrete radius array, with the viscosity cuts ``cuts``.
 
         Parameters
@@ -256,6 +266,8 @@ class NodeStructure:
         cuts
             ``((lo, hi), ...)``: the node indices of the range of each viscosity cut;
             default none.
+        overlapping_cuts
+            ``True`` lets the ranges of the cuts overlap (the field of the same name).
 
         Raises
         ------
@@ -275,7 +287,7 @@ class NodeStructure:
         if any(b == a + 1 for a, b in zip(pairs[:-1], pairs[1:])):
             raise ValueError("three equal neighbouring radii: a jump pair has exactly two nodes")
         return cls(radius=tuple(float(x) for x in r), pairs=pairs, consistent_core=bool(consistent_core),
-                   cuts=tuple((int(lo), int(hi)) for lo, hi in cuts))
+                   cuts=tuple((int(lo), int(hi)) for lo, hi in cuts), overlapping_cuts=bool(overlapping_cuts))
 
 
 def consistent_core_mass(r_cmb, core_density, units: Units) -> jax.Array:
