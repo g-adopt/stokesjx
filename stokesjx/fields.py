@@ -194,8 +194,7 @@ def radial_integral(kernels: Kernels, density, weights) -> Fields:
     F = pad(jnp.einsum("olj,j...lm->o...lm", Kw, rows))
     interior = (None, None)
     if kernels.horizontal_velocity is not None:
-        # The interior velocity kernels (2, K, L, N) in a second einsum, so that the
-        # program of the four surface fields does not change.
+        # A second einsum, so that the program of the four surface fields does not change.
         Kv = jnp.stack([jnp.asarray(kernels.horizontal_velocity), jnp.asarray(kernels.radial_velocity)]) * w
         V = pad(jnp.einsum("oqlj,j...lm->oq...lm", Kv, rows))
         interior = (V[0], V[1])

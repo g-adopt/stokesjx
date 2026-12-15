@@ -276,8 +276,8 @@ def stokes_kernels(profile: RadialProfile, config: StokesConfig, *, exponentials
         ``None`` (default), or a sequence of node indices (Python integers, static;
         negative indices count from the surface): the nodes at which the velocity inside
         the mantle is computed, ``Kernels.horizontal_velocity`` and
-        ``Kernels.radial_velocity`` of shape ``(K, L, N)``. Without it the program is that
-        of a call without the option. A new tuple compiles a new program.
+        ``Kernels.radial_velocity`` of shape ``(K, L, N)``. A new tuple compiles a new
+        program.
 
     Returns
     -------

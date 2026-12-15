@@ -1254,10 +1254,10 @@ class Layers:
         Returns
         -------
         Kernels
-            Every kernel ``(L, N_in)`` (the interior velocity kernels ``(K, L, N_in)``:
-            the sources are mapped, the output nodes stay nodes of the construction
-            table), ``degree_one_imbalance`` ``(N_in,)`` mapped with the same weights, ``radius`` the static input radius, and the degrees and the
-            frame of the input.
+            Every kernel ``(L, N_in)``, ``degree_one_imbalance`` ``(N_in,)`` mapped with
+            the same weights, ``radius`` the static input radius, and the degrees and the
+            frame of the input. The interior velocity kernels are ``(K, L, N_in)``: the
+            sources are mapped, the output nodes stay nodes of the construction table.
 
         Notes
         -----
@@ -1292,7 +1292,6 @@ class Layers:
         imb = None if imb is None else self._to_input(jnp.asarray(imb), a, t)
         interior = {}
         if kernels.horizontal_velocity is not None:
-            # The source axis is mapped; the output nodes stay nodes of the construction table.
             interior = {n: self._to_input(jnp.asarray(getattr(kernels, n)), a, t)
                         for n in ("horizontal_velocity", "radial_velocity")}
         return Kernels(degrees=kernels.degrees, degree_one_frame=kernels.degree_one_frame,

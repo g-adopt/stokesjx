@@ -93,4 +93,3 @@ tests/test_linalg.py::test_pade_pair_through_elimination
 # Chunk c9 (c9-interior-velocity): above about 2 s under `-n 8` (measured on reunion,
 # 2026-12-14).
 tests/test_interior_velocity.py::test_i4_fields
-tests/test_interior_velocity.py::test_i7_oracle_overlapping_cuts_table

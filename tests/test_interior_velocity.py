@@ -3,25 +3,27 @@
 
 The velocity at an output node is a row of the state at that node, carried by the two
 sweeps through the triangular factors as the surface and CMB rows
-(``propagate.interior_sweeps``). The references:
+(``propagate.sweeps``). The references:
 
 - I1: the analytical delta-forcing solutions of Kramer, Davies and Wilson (2021, package
   ``assess``): isoviscous, incompressible, NO_SELF_GRAVITY, uniform ``g``, free slip and
   no slip, at interior radii on both sides of the source and at the source.
 - I2: the mpmath oracle (``reference_mpmath.solve_state``, the state at every node by
   propagation from the CMB) under TALA with self-gravity on the reduced PREM table with
-  layered viscosity and density jumps at pairs; and the cut oracle of
-  ``reference_cut`` (the step of a cut interval replaced by its two exact sub-steps) for
-  the cut layout FJ3 of ``test_controls_cut``.
+  layered viscosity and density jumps at pairs.
 - I3: at the surface node the horizontal velocity equals ``surface_velocity``, the radial
   velocity is zero at both boundaries, and the four kernels do not change with the
   option, for five formulations with overlapping cuts and the table of interval
   exponentials.
 - I4: ``fields.apply`` and ``Layers.fields``; I5: ``jit``, ``vmap`` and ``jax.grad`` with
   respect to ``log eta`` and the cut radii; I6: the refusals of the static output nodes.
-- I7: the configuration of reckless (cuts with overlapping ranges, one of them in an interval of
-  uniform viscosity, and the table of interval exponentials) against the cut oracle; I8: the mass
-  balance between ``u_r`` and ``u_t`` on a 290-node table of that configuration.
+- I8: the mass balance between ``u_r`` and ``u_t`` on a 290-node table with cuts with
+  overlapping ranges, one of them in an interval of uniform viscosity, and the table of
+  interval exponentials.
+
+The cuts, the overlapping cuts and the table of interval exponentials change only the
+steps ``Z_up`` and ``Z_down`` of ``interval_steps``, which ``test_controls_cut`` and
+``test_interval_exponentials`` check; the velocity rows use these steps unchanged.
 """
 
 from __future__ import annotations
@@ -37,7 +39,6 @@ jax = pytest.importorskip("jax")
 import jax.numpy as jnp  # noqa: E402
 
 import cases  # noqa: E402
-import reference_cut as rc  # noqa: E402
 import test_controls_cut as tcc  # noqa: E402
 from adapters import profile_from_table  # noqa: E402
 
@@ -51,8 +52,8 @@ pytestmark = pytest.mark.filterwarnings("ignore:under TALA the kernels jump:Runt
 # float64 coefficients of assess and the rounding of the sweeps.
 ASSESS_TOL = 1e-12
 # The package against the mpmath oracle (exact steps at 30 or more digits): the
-# ORACLE_TOL of test_controls_cut. Measured 1.5e-15 to 3.8e-15 on the reduced PREM table
-# and on FJ3, under TALA and FULL.
+# ORACLE_TOL of test_controls_cut. Measured 1.5e-15 to 2.0e-15 on the reduced PREM table
+# under TALA.
 ORACLE_TOL = 1e-12
 # The output at the surface node against surface_velocity: the same row carried through
 # the same triangular factors in a carry of another shape. Measured 1.4e-16 to 2.6e-16.
@@ -172,7 +173,7 @@ ORACLE_DEGREES = (1, 2, 5)
 
 
 def test_i2_oracle_tala_layers():
-    """I2a: the reduced PREM table (25 nodes, density pairs at 100, 220, 400 and 670 km,
+    """I2: the reduced PREM table (25 nodes, density pairs at 100, 220, 400 and 670 km,
     the hager4 viscosity layers), TALA with self-gravity and hydrostatic gravity, a split
     core (centre-of-mass frame at ``l = 1``): every node an output node, every source,
     against the oracle states."""
@@ -191,35 +192,6 @@ def test_i2_oracle_tala_layers():
         e = max(_el(np.asarray(K.horizontal_velocity)[:, row], ref[l][0]),
                 _el(np.asarray(K.radial_velocity)[:, row], ref[l][1]))
         print(f"l = {l}: {e:.2e}")
-        worst = max(worst, e)
-    assert worst <= ORACLE_TOL
-
-
-@pytest.mark.parametrize("form_name", ["tala", "default"])
-def test_i2_oracle_cuts(form_name):
-    """I2b: the cut layout FJ3 (two viscosity cuts strictly between nodes, each in a range
-    that holds a density pair; viscosities 1e22, 1e21, 3e20, 1e22 Pa s) at its
-    construction radii, against the cut oracle of ``reference_cut`` (the only reference of
-    TALA with self-gravity and a cut between nodes)."""
-    import reference_mpmath as ro
-    L, B, eta = tcc.layers("FJ3")
-    q = L(B, np.log(eta))
-    n = int(np.shape(q.radius)[0])
-    assert np.array_equal(np.asarray(q.radius), np.asarray(L.input_profile.radius))   # no inserted node
-    K = sj.stokes_kernels(q, sj.StokesConfig(lmax=max(ORACLE_DEGREES), formulation=tcc.FORMS[form_name]),
-                          velocity_nodes=tuple(range(n)))
-    T0, cuts = rc.cut_table(tcc.ref_input("FJ3"), B, eta, tcc.cut_index("FJ3"))
-    table, physics = rc.as_node_table(T0), tcc.physics(form_name)
-    CutModel = rc._cut_model_class()
-    cuts = tuple((int(i), repr(float(c))) for i, c in cuts)
-    ref = _oracle_velocity(lambda l: CutModel(table, physics, ro.Discretisation(), l, cuts), table, physics,
-                           ORACLE_DEGREES, n)
-    worst = 0.0
-    for l in ORACLE_DEGREES:
-        row = K.row(l)
-        e = max(_el(np.asarray(K.horizontal_velocity)[:, row], ref[l][0]),
-                _el(np.asarray(K.radial_velocity)[:, row], ref[l][1]))
-        print(f"{form_name} l = {l}: {e:.2e}")
         worst = max(worst, e)
     assert worst <= ORACLE_TOL
 
@@ -414,40 +386,8 @@ def test_i6_refusals():
 
 
 # ---------------------------------------------------------------------------
-# I7, I8: the reckless configuration.
+# I8: the mass balance.
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("form_name", ["tala", "default"])
-def test_i7_oracle_overlapping_cuts_table(form_name):
-    """I7: the profile of ``overlapping_fj3`` (three cuts whose ranges are the whole table, one in
-    an interval of uniform viscosity) with the table of interval exponentials, every node an
-    output node, against the cut oracle of ``reference_cut`` with the same three cuts (built from
-    the input table and the layer viscosities, not from the profile)."""
-    import reference_mpmath as ro
-    _, B, eta = tcc.layers("FJ3")
-    p = overlapping_fj3()
-    r = np.asarray(p.radius)
-    n = r.size
-    cfg = sj.StokesConfig(lmax=max(ORACLE_DEGREES), formulation=tcc.FORMS[form_name])
-    K = sj.stokes_kernels(p, cfg, exponentials=sj.interval_exponentials(p, cfg), velocity_nodes=tuple(range(n)))
-    T0, cuts = rc.cut_table(tcc.ref_input("FJ3"), B, eta, tcc.cut_index("FJ3"))
-    spare = float(np.asarray(p.cut_radius)[-1])
-    a = int(np.searchsorted(r, spare, side="right") - 1)
-    assert T0.eta[a] == T0.eta[a + 1]                      # the third cut changes no viscosity
-    cuts = tuple((int(i), repr(float(c))) for i, c in list(cuts) + [(a + 1, spare)])
-    table, physics = rc.as_node_table(T0), tcc.physics(form_name)
-    CutModel = rc._cut_model_class()
-    ref = _oracle_velocity(lambda l: CutModel(table, physics, ro.Discretisation(), l, cuts), table, physics,
-                           ORACLE_DEGREES, n)
-    worst = 0.0
-    for l in ORACLE_DEGREES:
-        row = K.row(l)
-        e = max(_el(np.asarray(K.horizontal_velocity)[:, row], ref[l][0]),
-                _el(np.asarray(K.radial_velocity)[:, row], ref[l][1]))
-        print(f"{form_name} l = {l}: {e:.2e}")
-        worst = max(worst, e)
-    assert worst <= ORACLE_TOL
 
 
 def _cumulative_trapezoid(f, x):

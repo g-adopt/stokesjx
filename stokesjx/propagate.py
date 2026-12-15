@@ -490,25 +490,45 @@ class SweepResult(NamedTuple):
         ``(N, L, 6, 3)``: orthonormal basis of the surface solutions at each node.
     rows_down
         ``(N, L, 4, 3)``: the four surface output rows in the coordinates of ``q_down``.
+    interior_up
+        ``(N, L, 2K, 3)``, or ``None`` without output nodes: at node ``j``, the velocity
+        rows of the output nodes ``k <= j`` in the coordinates of ``q_up``; zero for ``k > j``.
+    interior_down
+        ``(N, L, 2K, 3)`` or ``None``: at node ``j``, the velocity rows of the output nodes
+        ``k >= j`` in the coordinates of ``q_down``; zero for ``k < j``.
     """
 
     q_up: jax.Array
     row_up: jax.Array
     q_down: jax.Array
     rows_down: jax.Array
+    interior_up: jax.Array | None = None
+    interior_down: jax.Array | None = None
 
 
-def _sweep_body(carry, Z):
+def _sweep_body(carry, Z, rows=None, kind=None):
     """One interval of a sweep: carry the basis through the step, orthonormalise it,
     and carry the output rows through the triangular factor. Shapes: ``Q (L, 6, 3)``,
-    ``W (L, k, 3)``, ``Z (L, 6, 6)``."""
-    Q, W = carry
+    ``W (L, k, 3)``, ``Z (L, 6, 6)``.
+
+    With the static velocity rows ``rows (L, 2, 6)`` in ``z`` and the row ``kind (2K,)``
+    of each output, the carry also holds the rows ``V (L, 2K, 3)`` of the output nodes,
+    and ``Z`` is the step with the static mask ``(2K,)`` of the outputs at the node that
+    the step reaches. Before its node is reached the row of an output is zero, and
+    ``0 R^-1 = 0``, so the mask sets the row exactly once."""
+    Q, W = carry[:2]
+    if rows is not None:
+        Z, inject = Z
     Q, R = linalg.gram_schmidt3(Z @ Q)
     W = linalg.right_solve_upper3(W, R)
+    if rows is not None:
+        V = linalg.right_solve_upper3(carry[2], R) + inject[None, :, None] * (rows @ Q)[:, kind]
+        return (Q, W, V), (Q, W, V)
     return (Q, W), (Q, W)
 
 
-def sweeps(Z_up, Z_down, start_up, start_down, row_up, rows_down) -> SweepResult:
+def sweeps(Z_up, Z_down, start_up, start_down, row_up, rows_down, rows_z=None,
+           nodes: tuple[int, ...] | None = None) -> SweepResult:
     """The upward and the downward sweep (two ``lax.scan`` calls).
 
     Parameters
@@ -520,19 +540,44 @@ def sweeps(Z_up, Z_down, start_up, start_down, row_up, rows_down) -> SweepResult
     row_up, rows_down
         ``(L, 1, 6)`` and ``(L, 4, 6)``: the output rows on ``z`` at the CMB and at the
         surface.
+    rows_z, nodes
+        ``None`` (default), or the static ``(L, 2, 6)`` ``velocity_rows`` in ``z`` (divided
+        by ``S_l``) and the static output node of each of the ``K`` outputs: the sweeps
+        then also carry the velocity rows of the output nodes.
 
     The upward scan runs over the intervals from the CMB; its output ``i`` is the basis
     at node ``i + 1``. The downward scan runs with ``reverse=True`` from the surface; its
     output ``i`` is the basis at node ``i``. So neither needs a flip.
+
+    A state ``Q^up_j a`` below a sheet at node ``j`` is, at a node ``k <= j``, the state
+    ``Q^up_k R_(k+1)^-1 ... R_j^-1 a``, so the velocity row ``w`` of node ``k`` acts on
+    ``a`` as ``w Q^up_k R_(k+1)^-1 ... R_j^-1``: the row is set to ``w Q^up_k`` when the
+    upward sweep reaches node ``k`` and carried upward through the triangular factors as
+    the CMB row. The downward sweep does the same for the state ``Q^dn_j b`` above the
+    sheet at the nodes ``k >= j``. The rows shrink where the basis grows, as the rows of
+    the surface and the CMB outputs (NOTES/docs/equations.md section 16).
     """
     Q0, _ = linalg.gram_schmidt3(start_up)
     QN, _ = linalg.gram_schmidt3(start_down)
     v0 = row_up @ Q0
     WN = rows_down @ QN
-    _, (Qu, vu) = lax.scan(_sweep_body, (Q0, v0), Z_up)
-    _, (Qd, Wd) = lax.scan(_sweep_body, (QN, WN), Z_down, reverse=True)
-    return SweepResult(q_up=jnp.concatenate([Q0[None], Qu]), row_up=jnp.concatenate([v0[None], vu]),
-                       q_down=jnp.concatenate([Qd, QN[None]]), rows_down=jnp.concatenate([Wd, WN[None]]))
+    body, up, down = _sweep_body, ((Q0, v0), Z_up), ((QN, WN), Z_down)
+    if nodes is not None:
+        node_of = np.asarray(nodes * 2)                                   # (2K,): u_t rows, then u_r rows
+        kind = np.repeat(np.arange(2), len(nodes))                       # (2K,): the row of each output
+        inject = (np.arange(Z_up.shape[0] + 1)[:, None] == node_of[None, :]).astype(np.float64)   # (N, 2K)
+        rows = np.asarray(rows_z)
+        body = functools.partial(_sweep_body, rows=rows, kind=kind)
+        V0 = inject[0][None, :, None] * (rows @ Q0)[:, kind]
+        VN = inject[-1][None, :, None] * (rows @ QN)[:, kind]
+        # Step i of the upward scan reaches node i + 1; step i of the downward scan (reverse)
+        # reaches node i.
+        up, down = ((Q0, v0, V0), (Z_up, inject[1:])), ((QN, WN, VN), (Z_down, inject[:-1]))
+    _, out_up = lax.scan(body, *up)
+    _, out_down = lax.scan(body, *down, reverse=True)
+    ups = [jnp.concatenate([c[None], s]) for c, s in zip(up[0], out_up)]
+    downs = [jnp.concatenate([s, c[None]]) for c, s in zip(down[0], out_down)]
+    return SweepResult(*ups[:2], *downs[:2], *ups[2:], *downs[2:])
 
 
 def velocity_rows(degrees) -> np.ndarray:
@@ -554,85 +599,8 @@ def velocity_rows(degrees) -> np.ndarray:
     return rows
 
 
-class InteriorRows(NamedTuple):
-    """The velocity rows of the output nodes, carried by both sweeps (``interior_sweeps``).
-
-    Attributes
-    ----------
-    up
-        ``(N, L, 2K, 3)``: at node ``j``, the rows of the outputs at the nodes
-        ``k <= j`` in the coordinates of ``q_up``; zero for ``k > j``.
-    down
-        ``(N, L, 2K, 3)``: at node ``j``, the rows of the outputs at the nodes
-        ``k >= j`` in the coordinates of ``q_down``; zero for ``k < j``.
-    """
-
-    up: jax.Array
-    down: jax.Array
-
-
-def _sweep_body_interior(carry, xs, *, rows, kind):
-    """``_sweep_body`` that also carries the rows ``V (L, 2K, 3)`` of the output nodes and
-    sets the rows of the outputs at the node that the step reaches. ``xs`` holds the step
-    ``Z (L, 6, 6)`` and the static mask ``(2K,)`` of the outputs at that node; ``rows``
-    is the static ``(L, 2K, 6)`` array of the output rows in ``z``. Before its node is
-    reached the row of an output is zero, and ``0 R^-1 = 0``, so the mask sets the row
-    exactly once."""
-    Q, W, V = carry
-    Z, inject = xs
-    Q, R = linalg.gram_schmidt3(Z @ Q)
-    W = linalg.right_solve_upper3(W, R)
-    V = linalg.right_solve_upper3(V, R) + inject[None, :, None] * (rows @ Q)[:, kind]
-    return (Q, W, V), (Q, W, V)
-
-
-def interior_sweeps(Z_up, Z_down, start_up, start_down, row_up, rows_down, rows_z,
-                    nodes: tuple[int, ...]) -> tuple[SweepResult, InteriorRows]:
-    """``sweeps`` with the velocity rows of the output nodes carried as well.
-
-    A state ``Q^up_j a`` below a sheet at node ``j`` is, at a node ``k <= j``, the state
-    ``Q^up_k R_(k+1)^-1 ... R_j^-1 a``, so the velocity row ``w`` of node ``k`` acts on
-    ``a`` as ``w Q^up_k R_(k+1)^-1 ... R_j^-1``: the row is set to ``w Q^up_k`` when the
-    upward sweep reaches node ``k`` and carried upward through the triangular factors as
-    the CMB row. The downward sweep does the same for the state ``Q^dn_j b`` above the
-    sheet at the nodes ``k >= j``. The rows shrink where the basis grows, as the rows of
-    the surface and the CMB outputs (NOTES/docs/equations.md section 16).
-
-    Parameters
-    ----------
-    Z_up, Z_down, start_up, start_down, row_up, rows_down
-        As in ``sweeps``.
-    rows_z : numpy.ndarray
-        Static ``(L, 2, 6)``: ``velocity_rows`` in ``z`` (divided by ``S_l``).
-    nodes : tuple of int
-        Static: the output node of each of the ``K`` outputs.
-
-    Returns
-    -------
-    ``(SweepResult, InteriorRows)``; the ``SweepResult`` equals that of ``sweeps``.
-    """
-    n_nodes, K = Z_up.shape[0] + 1, len(nodes)
-    node_of = np.asarray(nodes * 2)                                       # (2K,): u_t rows, then u_r rows
-    rows = np.asarray(rows_z)                                             # (L, 2, 6), static
-    kind = np.repeat(np.arange(2), K)                                    # (2K,): the row of each output
-    inject = (np.arange(n_nodes)[:, None] == node_of[None, :]).astype(np.float64)    # (N, 2K), static
-    body = functools.partial(_sweep_body_interior, rows=rows, kind=kind)
-    Q0, _ = linalg.gram_schmidt3(start_up)
-    QN, _ = linalg.gram_schmidt3(start_down)
-    v0, WN = row_up @ Q0, rows_down @ QN
-    V0 = inject[0][None, :, None] * (rows @ Q0)[:, kind]
-    VN = inject[-1][None, :, None] * (rows @ QN)[:, kind]
-    # Step i of the upward scan reaches node i + 1; step i of the downward scan (reverse)
-    # reaches node i.
-    _, (Qu, vu, Vu) = lax.scan(body, (Q0, v0, V0), (Z_up, inject[1:]))
-    _, (Qd, Wd, Vd) = lax.scan(body, (QN, WN, VN), (Z_down, inject[:-1]), reverse=True)
-    sweep = SweepResult(q_up=jnp.concatenate([Q0[None], Qu]), row_up=jnp.concatenate([v0[None], vu]),
-                        q_down=jnp.concatenate([Qd, QN[None]]), rows_down=jnp.concatenate([Wd, WN[None]]))
-    return sweep, InteriorRows(up=jnp.concatenate([V0[None], Vu]), down=jnp.concatenate([Vd, VN[None]]))
-
-
-def solve_nodes_and_outputs(sweep: SweepResult, jumps_z, plan: StaticPlan) -> tuple[jax.Array, jax.Array]:
-    """The node systems and the outputs.
+def node_coefficients(sweep: SweepResult, jumps_z, plan: StaticPlan) -> jax.Array:
+    """The solution ``(a, b)`` of the node systems.
 
     At node ``j``: ``Q_dn b - Q_up a = S_l J_j`` (the state above the sheet minus the
     state below is the jump), so ``[-Q_up, Q_dn] (a, b) = S_l J_j``. The rows of every
@@ -650,26 +618,6 @@ def solve_nodes_and_outputs(sweep: SweepResult, jumps_z, plan: StaticPlan) -> tu
 
     Returns
     -------
-    ``(cmb, surface)``: ``(L, N)`` CMB topography and ``(4, L, N)`` surface outputs
-    (geoid, surface topography, surface velocity, applied potential ``y5_a``).
-    """
-    return node_outputs(sweep, node_coefficients(sweep, jumps_z, plan))
-
-
-def node_coefficients(sweep: SweepResult, jumps_z, plan: StaticPlan) -> jax.Array:
-    """The solution ``(a, b)`` of the node systems of ``solve_nodes_and_outputs``.
-
-    Parameters
-    ----------
-    sweep : SweepResult
-        The bases of both sweeps.
-    jumps_z : jax.Array
-        ``(N, L, 6)``: the jumps in ``z``.
-    plan : StaticPlan
-        The static plan (node solver).
-
-    Returns
-    -------
     ``(N, L, 6)``: ``a`` (the first three entries) in the coordinates of ``q_up``, ``b``
     in those of ``q_down``.
     """
@@ -683,21 +631,22 @@ def node_outputs(sweep: SweepResult, x) -> tuple[jax.Array, jax.Array]:
 
     Parameters
     ----------
-    sweep : SweepResult
-        The bases and the carried rows of both sweeps.
-    x : jax.Array
+    sweep
+        ``SweepResult``.
+    x
         ``(N, L, 6)``: ``node_coefficients``.
 
     Returns
     -------
-    ``(cmb, surface)`` of shapes ``(L, N)`` and ``(4, L, N)``, as ``solve_nodes_and_outputs``.
+    ``(cmb, surface)``: ``(L, N)`` CMB topography and ``(4, L, N)`` surface outputs
+    (geoid, surface topography, surface velocity, applied potential ``y5_a``).
     """
     cmb = jnp.einsum("nlk,nlk->ln", sweep.row_up[:, :, 0, :], x[..., :3])
     surface = jnp.einsum("nlok,nlk->oln", sweep.rows_down, x[..., 3:])
     return cmb, surface
 
 
-def interior_outputs(rows: InteriorRows, x, nodes: tuple[int, ...]) -> jax.Array:
+def interior_outputs(sweep: SweepResult, x, nodes: tuple[int, ...]) -> jax.Array:
     """The velocity kernels at the output nodes, ``(2, K, L, N)``: index 0 of the first
     axis is ``u_t(r_k) sqrt(l (l + 1))``, index 1 is ``u_r(r_k)``, m/s per kg/m^2.
 
@@ -710,16 +659,16 @@ def interior_outputs(rows: InteriorRows, x, nodes: tuple[int, ...]) -> jax.Array
 
     Parameters
     ----------
-    rows : InteriorRows
-        The carried rows of ``interior_sweeps``.
+    sweep : SweepResult
+        The sweeps with the velocity rows of the output nodes.
     x : jax.Array
         ``(N, L, 6)``: ``node_coefficients``.
     nodes : tuple of int
         Static: the output node of each of the ``K`` outputs.
     """
     n_nodes, K = x.shape[0], len(nodes)
-    up = jnp.einsum("nlmk,nlk->mln", rows.up, x[..., :3])
-    down = jnp.einsum("nlmk,nlk->mln", rows.down, x[..., 3:])
+    up = jnp.einsum("nlmk,nlk->mln", sweep.interior_up, x[..., :3])
+    down = jnp.einsum("nlmk,nlk->mln", sweep.interior_down, x[..., 3:])
     use_down = (np.arange(n_nodes)[None, :] <= np.asarray(nodes * 2)[:, None])[:, None, :]    # (2K, 1, N), static
     return jnp.where(use_down, down, up).reshape((2, K) + up.shape[1:])
 
@@ -774,27 +723,19 @@ def _core(profile: RadialProfile, plan: StaticPlan, config: StokesConfig, ref_ru
     row_up = (wc[None, :] / S)[:, None, :]
     rows_down = ws / S[:, None, :]
 
-    out = dict(horizontal_velocity=None, radial_velocity=None)
-    if velocity_nodes is None:
-        # The two sweeps.
-        sweep = sweeps(Z_up, Z_down, start_up, start_down, row_up, rows_down)
+    # The two sweeps.
+    rows_z = None if velocity_nodes is None else velocity_rows(degrees) / S[:, None, :]
+    sweep = sweeps(Z_up, Z_down, start_up, start_down, row_up, rows_down, rows_z, velocity_nodes)
 
-        # Jumps in z and the node solve.
-        J = system.jump_vectors(r, g, eta_ref, units)                    # (N, 6)
-        cmb, surface = solve_nodes_and_outputs(sweep, J[:, None, :] * S[None], plan)
-    else:
-        # The same, with the velocity rows of the output nodes carried by both sweeps (a
-        # static branch: without output nodes the program above is unchanged).
-        sweep, interior = interior_sweeps(Z_up, Z_down, start_up, start_down, row_up, rows_down,
-                                          velocity_rows(degrees) / S[:, None, :], velocity_nodes)
-        J = system.jump_vectors(r, g, eta_ref, units)
-        x = node_coefficients(sweep, J[:, None, :] * S[None], plan)
-        cmb, surface = node_outputs(sweep, x)
-        velocity = interior_outputs(interior, x, velocity_nodes)
-        out = dict(horizontal_velocity=velocity[0], radial_velocity=velocity[1])
+    # Jumps in z and the node solve.
+    J = system.jump_vectors(r, g, eta_ref, units)                        # (N, 6)
+    x = node_coefficients(sweep, J[:, None, :] * S[None], plan)
+    cmb, surface = node_outputs(sweep, x)
 
-    out.update(geoid=surface[0], surface_topography=surface[1], cmb_topography=cmb,
+    out = dict(geoid=surface[0], surface_topography=surface[1], cmb_topography=cmb,
                surface_velocity=surface[2], degree_one_imbalance=None)
+    if velocity_nodes is not None:
+        out["horizontal_velocity"], out["radial_velocity"] = interior_outputs(sweep, x, velocity_nodes)
     if plan.frame is DegreeOneFrame.CENTRE_OF_MASS:
         # eq. 10.6: the uniform applied field A = phi_a(R) / R per unit sheet, with
         # phi_a = eta_ref y5_a / (rho_s R); the mass that it accelerates is the mantle
