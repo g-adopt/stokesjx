@@ -249,12 +249,8 @@ def stokes_kernels(profile: RadialProfile, config: StokesConfig, *, exponentials
         background, TALA, the boundary classes), the degree-1 frame, the units and the
         numerical options.
     exponentials
-        ``IntervalExponentials`` from ``interval_exponentials(profile, config)``, or
-        ``None`` (default). The exponentials of the whole intervals depend on the radius
-        and ``rho0`` only, and they take most of the run time; with the table a solve
-        computes only the exponentials of the cut intervals. The derivative with respect
-        to the radius or ``rho0`` does not pass through the table, so pass one only where
-        these leaves are fixed. A table of another structure or configuration raises
+        ``IntervalExponentials`` from ``interval_exponentials(profile, config)`` (see there
+        for the derivatives), or ``None`` (default). A table of another structure or configuration raises
         ``ValueError``, also under a trace; a table of another radius or ``rho0`` raises
         where both are concrete.
 
@@ -364,16 +360,11 @@ def stokes_kernels(profile: RadialProfile, config: StokesConfig, *, exponentials
     return propagate.solve(profile, config, exponentials=exponentials, _warn_stacklevel=3)
 
 
-@jax.tree_util.register_pytree_node_class
 class IntervalExponentials:
     """The Pade pairs of the whole intervals of a fixed radius and ``rho0``, for
     ``stokes_kernels(..., exponentials=...)``. Build it with ``interval_exponentials``.
 
-    The exponentials do not depend on the viscosity (``system``, eq. 4.5), and they take
-    most of the time of a solve (about 70 % on a 290-node table with a cut in every
-    interval). A sampler over the viscosity and the cut radii computes them once.
-
-    Attributes
+    Parameters
     ----------
     steps, inverse_steps
         ``(6, 6, N - 1, L)`` float64: ``E_i`` and ``E_i^-1`` of every interval and degree,
@@ -391,14 +382,17 @@ class IntervalExponentials:
         self.radius, self.rho0 = radius, rho0
         self.key = key
 
-    def tree_flatten(self):
-        """The four arrays are the children; ``key`` is the static auxiliary data."""
-        return (self.steps, self.inverse_steps, self.radius, self.rho0), self.key
 
-    @classmethod
-    def tree_unflatten(cls, key, children):
-        """The table of ``key`` and the four arrays ``children`` (``tree_flatten``)."""
-        return cls(*children, key)
+def _exponentials_flatten(t: IntervalExponentials):
+    return (t.steps, t.inverse_steps, t.radius, t.rho0), t.key
+
+
+def _exponentials_unflatten(key, children) -> IntervalExponentials:
+    return IntervalExponentials(*children, key)
+
+
+jax.tree_util.register_pytree_node(IntervalExponentials, _exponentials_flatten, _exponentials_unflatten)
+
 
 def interval_exponentials(profile: RadialProfile, config: StokesConfig) -> IntervalExponentials:
     """The interval exponentials of a fixed radius and ``rho0``, for repeated calls of
@@ -407,7 +401,7 @@ def interval_exponentials(profile: RadialProfile, config: StokesConfig) -> Inter
     Parameters
     ----------
     profile
-        ``RadialProfile``; its ``eta`` and ``cut_radius`` are not used.
+        ``RadialProfile``; the exponentials depend on its radius and ``rho0`` only.
     config
         ``StokesConfig`` of the later calls.
 
@@ -421,11 +415,12 @@ def interval_exponentials(profile: RadialProfile, config: StokesConfig) -> Inter
     The step across an interval is ``D expm(B) D^-1`` with a diagonal ``D`` of the
     viscosity and an exponent ``B`` that does not depend on the viscosity
     (NOTES/docs/equations.md section 4). The exponentials take most of the run time of a
-    call; with the table a call computes only the two sub-step exponentials of each
-    viscosity cut. The kernels agree with a call without the table to rounding. The
-    derivative of a later call with respect to the radius or ``rho0`` does not pass
-    through the table, so use it only where these leaves are fixed; the derivatives with
-    respect to ``eta`` and ``cut_radius`` are complete.
+    call (about 70 % on a 290-node table with a cut in every interval); with the table a
+    call computes only the two sub-step exponentials of each viscosity cut, and the
+    kernels agree with a call without the table to rounding. The derivative of a later
+    call with respect to the radius or ``rho0`` does not pass through the table, so use
+    it only where these leaves are fixed; the derivatives with respect to ``eta`` and
+    ``cut_radius`` are complete.
     """
     from . import propagate
     return propagate.interval_exponentials(profile, config)

@@ -351,16 +351,10 @@ def interval_steps(profile: RadialProfile, eta_ref, plan: StaticPlan, config: St
     The fractions are at most ``1 + 2 eps``, so the sub-exponents stay inside the static
     Pade bound of their interval, and ``f_lo + f_hi = 1`` up to rounding.
 
-    Overlapping cut ranges (``structure.overlapping_cuts``, a static branch): two cuts in
-    one interval cannot be represented (the interval would need three viscosities), and
-    the scatter would keep one of them. The steps of such an interval are set to NaN, so
-    every output is NaN; ``check_profile`` refuses a concrete ``cut_radius`` of this kind
-    before the solve.
-
-    Fixed exponentials (``exponentials``, a static branch): the Pade pairs ``E_i`` of the
-    whole intervals do not depend on the viscosity, so ``interval_exponentials`` computes
-    them once for a fixed radius and ``rho0``. With the table the call computes only the
-    ``2 C`` sub-exponents of the cut intervals; the steps are the same as without it.
+    With ``exponentials`` (a static branch), ``E_i`` and ``E_i^-1`` come from the table and
+    the Pade call holds the ``2 C`` sub-exponents only. Under
+    ``structure.overlapping_cuts`` (a static branch), the steps of an interval that holds
+    two cuts are NaN, because the interval would need three viscosities.
 
     Parameters
     ----------
@@ -374,46 +368,15 @@ def interval_steps(profile: RadialProfile, eta_ref, plan: StaticPlan, config: St
         ``StokesConfig``: the density scale ``rho_s`` of ``config.units``.
     exponentials
         ``IntervalExponentials`` of the radius and ``rho0`` of ``profile``, or ``None``
-        (default) to compute every exponential in the call.
+        (default).
     """
-    rho_s = config.units.density_scale
     structure = profile.structure
-    h = system.interval_widths(profile.radius, structure)
-    eta_bar, rho_bar = system.interval_material(profile.eta, profile.rho0, plan.material)
-    kappa_h = None
-    if plan.terms.anelastic:
-        kappa_h = system.kappa_widths(profile.radius, profile.rho0, structure, plan.kappa_rule)
-    B = system.balanced_exponent(plan.degrees, rho_bar / rho_s, h, kappa_h, self_gravity=plan.terms.self_gravity)
-    if exponentials is not None:
-        return _steps_from_table(profile, eta_ref, plan, B, h, eta_bar, exponentials)
-    if structure.cuts:
-        n, C = B.shape[2], len(structure.cuts)
-        a, h_lo, h_hi = system.cut_intervals(profile.radius, profile.cut_radius, structure)   # (C,) each
-        Ba = B[:, :, a]                                                                         # (6, 6, C, L)
-        # The two sub-exponents of every cut interval, appended to the batch of the
-        # interval exponents: one Pade call for n + 2 C exponents.
-        B = jnp.concatenate([B, (h_lo / h[a])[None, None, :, None] * Ba,
-                             (h_hi / h[a])[None, None, :, None] * Ba], axis=2)
-    E, E_inv = linalg.expm_pade_pair(B, plan.pade.order, plan.pade.squarings)
-    if structure.cuts:
-        E_lo, E_lo_inv = E[:, :, n:n + C], E_inv[:, :, n:n + C]
-        E_hi, E_hi_inv = E[:, :, n + C:], E_inv[:, :, n + C:]
-        E, E_inv = E[:, :, :n], E_inv[:, :, :n]
-    if plan.terms.anelastic and structure.pairs:
-        dE, dE_inv = system.anelastic_pair_terms(plan.degrees, profile.rho0, structure)
-        E, E_inv = E + dE, E_inv + dE_inv
+    eta_bar, E, E_inv, cut = _pade_pairs(profile, plan, config, exponentials)
     e_rel = eta_bar / eta_ref
     if not structure.cuts:
         to_scan = lambda Z: jnp.moveaxis(system.viscosity_similarity(Z, e_rel), (0, 1), (2, 3))
         return to_scan(E), to_scan(E_inv)
-    return _cut_steps(profile, eta_ref, E, E_inv, e_rel, a, (E_lo, E_lo_inv, E_hi, E_hi_inv))
-
-
-def _cut_steps(profile: RadialProfile, eta_ref, E, E_inv, e_rel, a, parts) -> tuple[jax.Array, jax.Array]:
-    """The steps of all intervals with the step of every cut interval replaced by the
-    product of its two parts (the tail of ``interval_steps``). ``parts`` holds the Pade
-    pairs of the lower and the upper sub-exponents, ``(6, 6, C, L)`` each."""
-    E_lo, E_lo_inv, E_hi, E_hi_inv = parts
+    a, E_lo, E_lo_inv, E_hi, E_hi_inv = cut
     vs = system.viscosity_similarity
     Z, Z_inv = vs(E, e_rel), vs(E_inv, e_rel)
     # The node viscosities on both sides of each cut: node a lies at or below the cut
@@ -422,7 +385,7 @@ def _cut_steps(profile: RadialProfile, eta_ref, E, E_inv, e_rel, a, parts) -> tu
     product = lambda X, Y: jnp.einsum("ijcl,jkcl->ikcl", X, Y)
     Z_cut = product(vs(E_hi, e_hi), vs(E_lo, e_lo))                 # upward: lower part first
     Z_cut_inv = product(vs(E_lo_inv, e_lo), vs(E_hi_inv, e_hi))     # downward: upper part first
-    if profile.structure.overlapping_cuts:
+    if structure.overlapping_cuts:
         shared = (jnp.sum(a[:, None] == a[None, :], axis=1) > 1)[None, None, :, None]
         Z_cut, Z_cut_inv = jnp.where(shared, jnp.nan, Z_cut), jnp.where(shared, jnp.nan, Z_cut_inv)
     Z, Z_inv = Z.at[:, :, a].set(Z_cut), Z_inv.at[:, :, a].set(Z_cut_inv)
@@ -430,44 +393,45 @@ def _cut_steps(profile: RadialProfile, eta_ref, E, E_inv, e_rel, a, parts) -> tu
     return to_scan(Z), to_scan(Z_inv)
 
 
-def _steps_from_table(profile: RadialProfile, eta_ref, plan: StaticPlan, B, h, eta_bar,
-                      table: IntervalExponentials) -> tuple[jax.Array, jax.Array]:
-    """``interval_steps`` with the Pade pairs of the whole intervals from ``table``: one
-    Pade call for the ``2 C`` sub-exponents of the cut intervals, none without cuts."""
-    structure = profile.structure
-    E, E_inv = table.steps, table.inverse_steps
-    e_rel = eta_bar / eta_ref
-    if not structure.cuts:
-        to_scan = lambda Z: jnp.moveaxis(system.viscosity_similarity(Z, e_rel), (0, 1), (2, 3))
-        return to_scan(E), to_scan(E_inv)
-    C = len(structure.cuts)
-    a, h_lo, h_hi = system.cut_intervals(profile.radius, profile.cut_radius, structure)
-    Ba = B[:, :, a]
-    sub = jnp.concatenate([(h_lo / h[a])[None, None, :, None] * Ba, (h_hi / h[a])[None, None, :, None] * Ba], axis=2)
-    S, S_inv = linalg.expm_pade_pair(sub, plan.pade.order, plan.pade.squarings)
-    parts = (S[:, :, :C], S_inv[:, :, :C], S[:, :, C:], S_inv[:, :, C:])
-    return _cut_steps(profile, eta_ref, E, E_inv, e_rel, a, parts)
-
-
-def _whole_interval_exponentials(profile: RadialProfile, plan: StaticPlan, config: StokesConfig):
-    """The Pade pairs of every whole interval with the TALA pair terms (the first part of
-    ``interval_steps`` without the cuts)."""
+def _pade_pairs(profile: RadialProfile, plan: StaticPlan, config: StokesConfig, exponentials=None):
+    """The Pade pairs of ``interval_steps``: ``(eta_bar, E, E_inv, cut)`` with the
+    interval-mean viscosity, the pairs of the whole intervals with the TALA pair terms,
+    ``(6, 6, N - 1, L)`` each, and ``(a, E_lo, E_lo_inv, E_hi, E_hi_inv)`` of the cuts
+    (``None`` without cuts)."""
     rho_s = config.units.density_scale
     structure = profile.structure
     h = system.interval_widths(profile.radius, structure)
-    _, rho_bar = system.interval_material(profile.eta, profile.rho0, plan.material)
+    eta_bar, rho_bar = system.interval_material(profile.eta, profile.rho0, plan.material)
     kappa_h = None
     if plan.terms.anelastic:
         kappa_h = system.kappa_widths(profile.radius, profile.rho0, structure, plan.kappa_rule)
     B = system.balanced_exponent(plan.degrees, rho_bar / rho_s, h, kappa_h, self_gravity=plan.terms.self_gravity)
-    E, E_inv = linalg.expm_pade_pair(B, plan.pade.order, plan.pade.squarings)
-    if plan.terms.anelastic and structure.pairs:
+    n = B.shape[2] if exponentials is None else 0       # whole-interval exponents in the Pade batch
+    if structure.cuts:
+        C = len(structure.cuts)
+        a, h_lo, h_hi = system.cut_intervals(profile.radius, profile.cut_radius, structure)   # (C,) each
+        Ba = B[:, :, a]                                                                         # (6, 6, C, L)
+        # The two sub-exponents of every cut interval, appended to the batch of the
+        # interval exponents: one Pade call for n + 2 C exponents.
+        B = jnp.concatenate([B[:, :, :n], (h_lo / h[a])[None, None, :, None] * Ba,
+                             (h_hi / h[a])[None, None, :, None] * Ba], axis=2)
+    if exponentials is None or structure.cuts:
+        E, E_inv = linalg.expm_pade_pair(B, plan.pade.order, plan.pade.squarings)
+    cut = None
+    if structure.cuts:
+        E_lo, E_lo_inv = E[:, :, n:n + C], E_inv[:, :, n:n + C]
+        E_hi, E_hi_inv = E[:, :, n + C:], E_inv[:, :, n + C:]
+        E, E_inv = E[:, :, :n], E_inv[:, :, :n]
+        cut = (a, E_lo, E_lo_inv, E_hi, E_hi_inv)
+    if exponentials is not None:
+        E, E_inv = exponentials.steps, exponentials.inverse_steps
+    elif plan.terms.anelastic and structure.pairs:
         dE, dE_inv = system.anelastic_pair_terms(plan.degrees, profile.rho0, structure)
         E, E_inv = E + dE, E_inv + dE_inv
-    return E, E_inv
+    return eta_bar, E, E_inv, cut
 
 
-_whole_interval_exponentials_jit = jax.jit(_whole_interval_exponentials, static_argnames=("plan", "config"))
+_pade_pairs_jit = jax.jit(_pade_pairs, static_argnames=("plan", "config"))
 
 
 def interval_exponentials(profile: RadialProfile, config: StokesConfig,
@@ -478,8 +442,7 @@ def interval_exponentials(profile: RadialProfile, config: StokesConfig,
     Parameters
     ----------
     profile
-        ``RadialProfile`` with concrete or traced leaves; ``eta`` and ``cut_radius`` are
-        not used.
+        ``RadialProfile`` with concrete or traced leaves, checked as for ``solve``.
     config
         ``StokesConfig`` of the later solves.
     discretisation
@@ -488,17 +451,12 @@ def interval_exponentials(profile: RadialProfile, config: StokesConfig,
     Returns
     -------
     ``IntervalExponentials``.
-
-    The derivative of a later solve with respect to the radius or ``rho0`` of the profile
-    does not pass through the table, so use it only where these leaves are fixed. The
-    derivatives with respect to ``eta`` and ``cut_radius`` are complete: neither enters the
-    exponentials of the whole intervals.
     """
     if not isinstance(profile, RadialProfile):
         raise TypeError(f"profile must be a RadialProfile, got {type(profile).__name__}")
     plan = static_plan(profile.structure, config, discretisation)
     check_profile(profile, plan, config)
-    E, E_inv = _whole_interval_exponentials_jit(profile, plan, config)
+    _, E, E_inv, _ = _pade_pairs_jit(profile, plan, config)
     return IntervalExponentials(E, E_inv, profile.radius, profile.rho0, (profile.structure, config, discretisation))
 
 
@@ -761,7 +719,7 @@ def check_profile(profile: RadialProfile, plan: StaticPlan, config: StokesConfig
             c = leaves["cut_radius"]
             count = np.clip(np.sum(st.cut_mask & (r_ref[None, :] <= c[:, None]), axis=1), 1, st.cut_hi - st.cut_lo)
             a = st.cut_lo + count - 1
-            values, first, counts = np.unique(a, return_index=True, return_counts=True)
+            values, counts = np.unique(a, return_counts=True)
             if np.any(counts > 1):
                 i = int(values[counts > 1][0])
                 q = np.flatnonzero(a == i)

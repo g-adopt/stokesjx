@@ -136,12 +136,9 @@ class NodeStructure:
         and lie in any interval (a layered viscosity with a varying number of boundaries
         at free positions, as in a trans-dimensional sampler). Two cuts must not lie in
         one interval: ``propagate.check_profile`` refuses this for a concrete
-        ``cut_radius``, and for a traced one the solver sets the steps of such an
-        interval to NaN (``propagate.interval_steps``). The node
-        viscosities must follow the cuts: the viscosity of the layer below a cut at the
-        nodes at or below it and of the layer above at the nodes above it. With the
-        default ``False`` the structure compares and hashes as a structure without this
-        field, so no jit key or Pade plan changes.
+        ``cut_radius``, and for a traced one every output is NaN. The node viscosities
+        must follow the cuts: the viscosity of the layer below a cut at the nodes at or
+        below it and of the layer above at the nodes above it.
 
     Attributes
     ----------
