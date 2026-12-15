@@ -82,6 +82,17 @@ class Fields:
     surface_velocity
         Same shape, m/s: the coefficients whose degree power is the mean square of the
         horizontal surface speed (eq. 9.4; zero under a no-slip surface).
+    velocity_nodes
+        Static: ``Kernels.velocity_nodes``, ``None`` or the ``K`` node indices of the
+        interior velocity.
+    horizontal_velocity
+        ``(K, *batch, [2,] lmax+1, lmax+1)``, m/s, or ``None`` without
+        ``velocity_nodes``: at each output node, the coefficients whose degree power is
+        the mean square of the horizontal speed of the poloidal flow at that radius. The
+        first axis follows ``velocity_nodes``.
+    radial_velocity
+        The same shape, m/s, or ``None``: the coefficients of the radial velocity
+        ``u_r`` at each output node, outward positive.
     """
 
     degrees: tuple[int, ...]
@@ -89,17 +100,24 @@ class Fields:
     surface_topography: jax.Array
     cmb_topography: jax.Array
     surface_velocity: jax.Array
+    velocity_nodes: tuple[int, ...] | None = None
+    horizontal_velocity: jax.Array | None = None
+    radial_velocity: jax.Array | None = None
+
+
+_INTERIOR_NAMES = ("horizontal_velocity", "radial_velocity")
 
 
 def _fields_flatten(f: Fields):
-    return tuple(getattr(f, n) for n in FIELD_NAMES), f.degrees
+    return tuple(getattr(f, n) for n in FIELD_NAMES + _INTERIOR_NAMES), (f.degrees, f.velocity_nodes)
 
 
-def _fields_unflatten(degrees, children) -> Fields:
+def _fields_unflatten(aux, children) -> Fields:
     # No validation: JAX unflattens with tracers and placeholders.
     f = object.__new__(Fields)
-    object.__setattr__(f, "degrees", degrees)
-    for n, v in zip(FIELD_NAMES, children):
+    object.__setattr__(f, "degrees", aux[0])
+    object.__setattr__(f, "velocity_nodes", aux[1])
+    for n, v in zip(FIELD_NAMES + _INTERIOR_NAMES, children):
         object.__setattr__(f, n, v)
     return f
 
@@ -150,7 +168,9 @@ def radial_integral(kernels: Kernels, density, weights) -> Fields:
     Returns
     -------
     Fields
-        Each array ``(*batch, lmax+1, lmax+1)``.
+        Each array ``(*batch, lmax+1, lmax+1)``; with interior velocity kernels
+        (``Kernels.velocity_nodes``) the two interior fields ``(K, *batch, lmax+1,
+        lmax+1)``.
 
     Notes
     -----
@@ -169,10 +189,16 @@ def radial_integral(kernels: Kernels, density, weights) -> Fields:
     K = jnp.stack([jnp.asarray(getattr(kernels, n)) for n in FIELD_NAMES])        # (4, L, N)
     Kw = K * w
     rows = jnp.asarray(density)[..., d0: lmax + 1, : lmax + 1]
-    F = jnp.einsum("olj,j...lm->o...lm", Kw, rows)
-    if d0 > 0:
-        F = jnp.concatenate([jnp.zeros(F.shape[:-2] + (d0, lmax + 1), F.dtype), F], axis=-2)
-    return Fields(kernels.degrees, *(F[k] for k in range(4)))
+    pad = lambda F: F if d0 == 0 else jnp.concatenate([jnp.zeros(F.shape[:-2] + (d0, lmax + 1), F.dtype), F],
+                                                      axis=-2)
+    F = pad(jnp.einsum("olj,j...lm->o...lm", Kw, rows))
+    interior = (None, None)
+    if kernels.horizontal_velocity is not None:
+        # A second einsum, so that the program of the four surface fields does not change.
+        Kv = jnp.stack([jnp.asarray(kernels.horizontal_velocity), jnp.asarray(kernels.radial_velocity)]) * w
+        V = pad(jnp.einsum("oqlj,j...lm->oq...lm", Kv, rows))
+        interior = (V[0], V[1])
+    return Fields(kernels.degrees, *(F[k] for k in range(4)), kernels.velocity_nodes, *interior)
 
 
 def apply(kernels: Kernels, density, profile: RadialProfile) -> Fields:
@@ -219,7 +245,9 @@ def apply(kernels: Kernels, density, profile: RadialProfile) -> Fields:
     Returns
     -------
     Fields
-        Each array ``(*batch, lmax+1, lmax+1)``, in the convention of ``density``.
+        Each array ``(*batch, lmax+1, lmax+1)``, in the convention of ``density``; the
+        interior velocity fields, where the kernels hold them, ``(K, *batch, lmax+1,
+        lmax+1)``.
 
     Examples
     --------

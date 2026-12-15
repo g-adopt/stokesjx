@@ -1256,7 +1256,8 @@ class Layers:
         Kernels
             Every kernel ``(L, N_in)``, ``degree_one_imbalance`` ``(N_in,)`` mapped with
             the same weights, ``radius`` the static input radius, and the degrees and the
-            frame of the input.
+            frame of the input. The interior velocity kernels are ``(K, L, N_in)``: the
+            sources are mapped, the output nodes stay nodes of the construction table.
 
         Notes
         -----
@@ -1289,9 +1290,14 @@ class Layers:
         mapped = self._to_input(stacked, a, t)
         imb = kernels.degree_one_imbalance
         imb = None if imb is None else self._to_input(jnp.asarray(imb), a, t)
+        interior = {}
+        if kernels.horizontal_velocity is not None:
+            interior = {n: self._to_input(jnp.asarray(getattr(kernels, n)), a, t)
+                        for n in ("horizontal_velocity", "radial_velocity")}
         return Kernels(degrees=kernels.degrees, degree_one_frame=kernels.degree_one_frame,
                        radius=jnp.asarray(self._r_in), geoid=mapped[0], surface_topography=mapped[1],
-                       cmb_topography=mapped[2], surface_velocity=mapped[3], degree_one_imbalance=imb)
+                       cmb_topography=mapped[2], surface_velocity=mapped[3], degree_one_imbalance=imb,
+                       velocity_nodes=kernels.velocity_nodes, **interior)
 
     def fields(self, kernels: Kernels, density) -> Fields:
         """The four fields of a density anomaly given on the input table (plan D11):

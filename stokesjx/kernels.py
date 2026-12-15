@@ -188,6 +188,20 @@ class Kernels:
         the momentum error of a split core (up to 7e-3 for a PREM core mass with
         ``rho_c = 9900``) and zero up to rounding for a consistent core. An exact zero
         in the raw frame and in the legacy frame, which have no applied field.
+    velocity_nodes
+        Static: ``None``, or the tuple of the ``K`` node indices of the interior velocity
+        (``stokes_kernels(..., velocity_nodes=...)``).
+    horizontal_velocity
+        ``(K, L, N)``, m/s per kg/m^2, or ``None`` without ``velocity_nodes``:
+        ``u_t(r_k) sqrt(l (l + 1))`` at the node ``k = velocity_nodes[q]`` (first axis
+        ``q``) for a sheet at node ``j``, the coefficient of the RMS horizontal speed at
+        the radius ``r_k`` (eq. 9.4 at an interior radius). At the surface node it is
+        ``surface_velocity``.
+    radial_velocity
+        ``(K, L, N)``, m/s per kg/m^2, or ``None``: ``u_r(r_k)``, outward positive. The
+        sphere mean of the square of the radial velocity of one degree is the sum over
+        ``m`` of the squared field coefficients in ``real_4pi``. Zero at the surface and
+        CMB nodes (``u_r = 0`` there).
     """
 
     degrees: tuple[int, ...]
@@ -198,6 +212,9 @@ class Kernels:
     cmb_topography: jax.Array
     surface_velocity: jax.Array
     degree_one_imbalance: jax.Array | None
+    velocity_nodes: tuple[int, ...] | None = None
+    horizontal_velocity: jax.Array | None = None
+    radial_velocity: jax.Array | None = None
 
     def row(self, l: int) -> int:
         """Index of degree ``l`` in the kernel arrays.
@@ -215,11 +232,11 @@ class Kernels:
 
 
 _KERNEL_LEAVES = ("radius", "geoid", "surface_topography", "cmb_topography", "surface_velocity",
-                  "degree_one_imbalance")
+                  "degree_one_imbalance", "horizontal_velocity", "radial_velocity")
 
 
 def _kernels_flatten(k: Kernels):
-    return tuple(getattr(k, f) for f in _KERNEL_LEAVES), (k.degrees, k.degree_one_frame)
+    return tuple(getattr(k, f) for f in _KERNEL_LEAVES), (k.degrees, k.degree_one_frame, k.velocity_nodes)
 
 
 def _kernels_unflatten(aux, children) -> Kernels:
@@ -227,6 +244,7 @@ def _kernels_unflatten(aux, children) -> Kernels:
     k = object.__new__(Kernels)
     object.__setattr__(k, "degrees", aux[0])
     object.__setattr__(k, "degree_one_frame", aux[1])
+    object.__setattr__(k, "velocity_nodes", aux[2])
     for f, v in zip(_KERNEL_LEAVES, children):
         object.__setattr__(k, f, v)
     return k
@@ -235,7 +253,8 @@ def _kernels_unflatten(aux, children) -> Kernels:
 jax.tree_util.register_pytree_node(Kernels, _kernels_flatten, _kernels_unflatten)
 
 
-def stokes_kernels(profile: RadialProfile, config: StokesConfig, *, exponentials=None) -> Kernels:
+def stokes_kernels(profile: RadialProfile, config: StokesConfig, *, exponentials=None,
+                   velocity_nodes=None) -> Kernels:
     """The geoid, surface topography, CMB topography and surface velocity kernels of a
     radial profile, for the degrees ``1 .. config.lmax`` (``2 .. lmax`` where the frame
     rule refuses degree 1) and every node as a source.
@@ -253,12 +272,19 @@ def stokes_kernels(profile: RadialProfile, config: StokesConfig, *, exponentials
         for the derivatives), or ``None`` (default). A table of another structure or configuration raises
         ``ValueError``, also under a trace; a table of another radius or ``rho0`` raises
         where both are concrete.
+    velocity_nodes
+        ``None`` (default), or a sequence of node indices (Python integers, static;
+        negative indices count from the surface): the nodes at which the velocity inside
+        the mantle is computed, ``Kernels.horizontal_velocity`` and
+        ``Kernels.radial_velocity`` of shape ``(K, L, N)``. A new tuple compiles a new
+        program.
 
     Returns
     -------
     Kernels
         The arrays of shape ``(L, N)`` over ``Kernels.degrees`` (``row(l)`` gives the row
-        of degree ``l``) and ``degree_one_imbalance`` of shape ``(N,)`` or ``None``.
+        of degree ``l``), ``degree_one_imbalance`` of shape ``(N,)`` or ``None``, and with
+        ``velocity_nodes`` the two interior velocity kernels.
 
     Notes
     -----
@@ -275,6 +301,11 @@ def stokes_kernels(profile: RadialProfile, config: StokesConfig, *, exponentials
     (Gram-Schmidt), and the output rows are carried through the triangular factors.
     At every node one 6x6 system joins the two bases across the sheet; all systems are
     one batched solve. The viscosity scale of the state is the largest node viscosity.
+    The velocity at an output node ``k`` is a row of the state at ``r_k``: it is set
+    when a sweep reaches node ``k`` and then carried away from ``k`` through the
+    triangular factors as the surface and CMB rows, upward for the sources above ``k``
+    (which see the CMB solution at ``r_k``) and downward for the sources at or below
+    ``k`` (the surface solution). The cost grows with the number of output nodes.
 
     Accuracy, measured with this package against the mpmath oracle at 60 to 250 digits
     (max-normalised per kernel and degree; NOTES/chunks/c2-forward-core/03-implementation.md
@@ -357,7 +388,8 @@ def stokes_kernels(profile: RadialProfile, config: StokesConfig, *, exponentials
     from . import propagate
     # stacklevel 3: the TALA warning of solve names the line of the caller of this
     # function (solve -> stokes_kernels -> caller).
-    return propagate.solve(profile, config, exponentials=exponentials, _warn_stacklevel=3)
+    return propagate.solve(profile, config, exponentials=exponentials, velocity_nodes=velocity_nodes,
+                           _warn_stacklevel=3)
 
 
 class IntervalExponentials:

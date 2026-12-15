@@ -3,7 +3,8 @@
 stokesjx computes, per spherical-harmonic degree ``l`` and per source radius, the
 response kernels of a viscous, self-gravitating, spherically symmetric mantle to a
 sheet of internal density anomaly: the geoid, the dynamic topography of the surface
-and of the core-mantle boundary (CMB), and the surface velocity. A field is the
+and of the core-mantle boundary (CMB), the surface velocity and, on request, the
+velocity at chosen nodes inside the mantle (``velocity_nodes``). A field is the
 radial integral of a kernel times the density anomaly. The physics follows Corrieu,
 Thoraval and Ricard (1995) and Hager and Clayton (1989), with self-consistent gravity,
 trapezoid weights of the radial integral and degree 1 in the centre-of-mass frame.
